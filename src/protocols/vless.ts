@@ -1,122 +1,79 @@
-import { connect } from "cloudflare:sockets";
 import { ProxyConfig } from "../config/defaults";
-import { resolveOutboundHost, TargetAddress } from "./common";
+import { decodeEarlyData, pickProxyIp, Tunnel } from "./common";
 
 function uuidToBytes(uuid: string): Uint8Array | null {
   const hex = uuid.replace(/-/g, "").trim();
   if (!/^[0-9a-fA-F]{32}$/.test(hex)) return null;
-  const bytes = new Uint8Array(16);
-  for (let i = 0; i < 16; i++) {
-    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  }
-  return bytes;
+  return Uint8Array.from({ length: 16 }, (_, i) => parseInt(hex.slice(i * 2, i * 2 + 2), 16));
 }
 
-function parseVlessHeader(buf: Uint8Array, expectedUuid: string): TargetAddress | null {
-  if (buf.byteLength < 22) return null;
-  const expectedBytes = uuidToBytes(expectedUuid);
-  if (!expectedBytes) return null;
+function parseVless(buf: Uint8Array, uuid: Uint8Array) {
+  if (buf.byteLength < 24) return null;
+  for (let i = 0; i < 16; i++) if (buf[1 + i] !== uuid[i]) return null;
 
-  for (let i = 0; i < 16; i++) {
-    if (buf[1 + i] !== expectedBytes[i]) return null;
-  }
+  const cmdIdx = 18 + buf[17];            // Addons بعد از بایت 17 می‌آید
+  if (buf[cmdIdx] !== 0x01) return null;  // فقط TCP
+  const port = (buf[cmdIdx + 1] << 8) | buf[cmdIdx + 2];
+  const atyp = buf[cmdIdx + 3];
+  let c = cmdIdx + 4;
+  let host: string;
 
-  const addonsLen = buf[17];
-  const portOffset = 18 + addonsLen;
-  if (buf.byteLength < portOffset + 4) return null;
+  if (atyp === 1) {
+    host = Array.from(buf.subarray(c, c + 4)).join("."); c += 4;
+  } else if (atyp === 2) {
+    const n = buf[c++];
+    host = new TextDecoder().decode(buf.subarray(c, c + n)); c += n;
+  } else if (atyp === 3) {
+    const p: string[] = [];
+    for (let i = 0; i < 16; i += 2) p.push(((buf[c + i] << 8) | buf[c + i + 1]).toString(16));
+    host = p.join(":"); c += 16;
+  } else return null;
 
-  const port = (buf[portOffset] << 8) | buf[portOffset + 1];
-  const addrType = buf[portOffset + 2];
-  let cursor = portOffset + 3;
-  let hostname = "";
-
-  if (addrType === 1) {
-    if (buf.byteLength < cursor + 4) return null;
-    hostname = Array.from(buf.slice(cursor, cursor + 4)).join(".");
-    cursor += 4;
-  } else if (addrType === 2) {
-    if (buf.byteLength < cursor + 1) return null;
-    const domainLen = buf[cursor];
-    cursor += 1;
-    if (buf.byteLength < cursor + domainLen) return null;
-    hostname = new TextDecoder().decode(buf.slice(cursor, cursor + domainLen));
-    cursor += domainLen;
-  } else if (addrType === 3) {
-    if (buf.byteLength < cursor + 16) return null;
-    const parts: string[] = [];
-    for (let i = 0; i < 16; i += 2) {
-      parts.push(((buf[cursor + i] << 8) | buf[cursor + i + 1]).toString(16));
-    }
-    hostname = parts.join(":");
-    cursor += 16;
-  } else {
-    return null;
-  }
-
-  return { hostname, port, headerLength: cursor };
+  if (c > buf.byteLength) return null;
+  return { version: buf[0], host, port, payload: buf.subarray(c) };
 }
 
 export async function handleVlessWebSocket(
-  request: Request,
-  webSocket: WebSocket,
-  config: ProxyConfig
+  request: Request, webSocket: WebSocket, config: ProxyConfig
 ): Promise<Response> {
   const url = new URL(request.url);
-  let initialized = false;
-  let writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
+  const proxyIp = pickProxyIp(url, config.proxyIp);
+  const uuid = uuidToBytes(config.uuid);
+  const protoHeader = request.headers.get("sec-websocket-protocol");
 
   webSocket.accept();
 
-  webSocket.addEventListener("message", async (event) => {
-    try {
-      if (!(event.data instanceof ArrayBuffer)) return;
-      const data = new Uint8Array(event.data);
+  let tunnel: Tunnel | null = null;
+  let chain: Promise<void> = Promise.resolve();
 
-      if (initialized && writer) {
-        await writer.write(data);
-        return;
-      }
+  const shutdown = (code = 1000, reason = "") => {
+    try { webSocket.close(code, reason); } catch {}
+    tunnel?.close();
+  };
 
-      const parsed = parseVlessHeader(data, config.uuid);
-      if (!parsed) {
-        webSocket.close(1008, "Invalid VLESS header");
-        return;
-      }
+  const onMessage = async (data: Uint8Array) => {
+    if (tunnel) { await tunnel.write(data); return; }
+    const p = uuid && parseVless(data, uuid);
+    if (!p) throw new Error("bad header");
+    tunnel = new Tunnel(webSocket, proxyIp, new Uint8Array([p.version, 0]));
+    await tunnel.open(p.host, p.port, p.payload);
+  };
 
-      initialized = true;
-      const outboundHost = resolveOutboundHost(url, config.proxyIp, parsed.hostname);
-      const payload = data.slice(parsed.headerLength);
+  const enqueue = (bytes: Uint8Array) => {
+    chain = chain.then(() => onMessage(bytes)).catch(() => shutdown(1008, "error"));
+  };
 
-      webSocket.send(new Uint8Array([0, 0]));
+  const early = decodeEarlyData(protoHeader);
+  if (early) enqueue(early);
 
-      const socket = connect({ hostname: outboundHost, port: parsed.port });
-      writer = socket.writable.getWriter();
-
-      if (payload.byteLength > 0) {
-        await writer.write(payload);
-      }
-
-      (async () => {
-        try {
-          const reader = socket.readable.getReader();
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value && value.byteLength > 0) {
-              webSocket.send(value);
-            }
-          }
-        } catch {}
-      })();
-    } catch {
-      try {
-        webSocket.close(1011, "VLESS stream error");
-      } catch {}
-    }
+  webSocket.addEventListener("message", (e) => {
+    if (typeof e.data === "string") return;
+    enqueue(new Uint8Array(e.data as ArrayBuffer));
   });
+  webSocket.addEventListener("close", () => shutdown());
+  webSocket.addEventListener("error", () => shutdown());
 
-  return new Response(null, {
-    status: 101,
-    webSocket,
-  } as ResponseInit & { webSocket: WebSocket });
+  const init: ResponseInit & { webSocket: WebSocket } = { status: 101, webSocket };
+  if (early && protoHeader) init.headers = { "Sec-WebSocket-Protocol": protoHeader };
+  return new Response(null, init);
 }
