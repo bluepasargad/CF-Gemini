@@ -1,14 +1,6 @@
-import { connect } from "cloudflare:sockets";
 import { ProxyConfig } from "../config/defaults";
-import { resolveOutboundHost } from "./common";
-
-async function sha224Hex(input: string): Promise<string> {
-  const bytes = new TextEncoder().encode(input);
-  const hashBuffer = await crypto.subtle.digest("SHA-224", bytes);
-  return Array.from(new Uint8Array(hashBuffer))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
+import { decodeEarlyData, parseSocksAddr, pickProxyIp, Tunnel } from "./common";
+import { sha224Hex } from "./sha224";
 
 export async function handleTrojanWebSocket(
   request: Request,
@@ -16,97 +8,58 @@ export async function handleTrojanWebSocket(
   config: ProxyConfig
 ): Promise<Response> {
   const url = new URL(request.url);
-  const expectedHash = await sha224Hex(config.trojanPassword);
-  let initialized = false;
-  let writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
+  const proxyIp = pickProxyIp(url, config.proxyIp);
+  const protoHeader = request.headers.get("sec-websocket-protocol");
+  const expected = sha224Hex(config.trojanPassword);
 
   webSocket.accept();
 
-  webSocket.addEventListener("message", async (event) => {
-    if (!(event.data instanceof ArrayBuffer)) return;
-    const data = new Uint8Array(event.data);
+  const tunnel = new Tunnel(webSocket, proxyIp);
+  let started = false;
+  let chain: Promise<void> = Promise.resolve();
 
-    if (initialized && writer) {
-      try {
-        await writer.write(data);
-      } catch {}
+  const shutdown = (code = 1000, reason = "") => {
+    try { webSocket.close(code, reason); } catch {}
+    tunnel.close();
+  };
+
+  const onMessage = async (data: Uint8Array) => {
+    if (started) {
+      await tunnel.write(data);
       return;
     }
 
-    // 56 بایت هگز SHA-224 + 2 بایت CRLF + حداقل 4 بایت آدرس/پورت
-    if (data.byteLength < 62) {
-      webSocket.close(1008, "Invalid Trojan packet");
-      return;
-    }
+    // 56 هگز + CRLF + CMD + ATYP + حداقل آدرس/پورت
+    if (data.byteLength < 62) throw new Error("short");
 
-    const receivedHash = new TextDecoder().decode(data.slice(0, 56)).toLowerCase();
-    if (receivedHash !== expectedHash.toLowerCase()) {
-      webSocket.close(1008, "Trojan authentication failed");
-      return;
-    }
+    const received = new TextDecoder().decode(data.subarray(0, 56)).toLowerCase();
+    if (received !== expected) throw new Error("auth");
 
-    let cursor = 56;
-    if (data[cursor] === 0x0d && data[cursor + 1] === 0x0a) {
-      cursor += 2;
-    }
+    if (data[56] !== 0x0d || data[57] !== 0x0a) throw new Error("crlf");
+    if (data[58] !== 0x01) throw new Error("only CONNECT is supported");
 
-    // cmd (1 byte)
-    cursor += 1;
-    const addrType = data[cursor++];
-    let targetHostname = "";
+    const { host, port, next } = parseSocksAddr(data, 59);
+    const start = data[next] === 0x0d && data[next + 1] === 0x0a ? next + 2 : next;
 
-    if (addrType === 0x01) {
-      targetHostname = Array.from(data.slice(cursor, cursor + 4)).join(".");
-      cursor += 4;
-    } else if (addrType === 0x03) {
-      const len = data[cursor++];
-      targetHostname = new TextDecoder().decode(data.slice(cursor, cursor + len));
-      cursor += len;
-    } else if (addrType === 0x04) {
-      const parts: string[] = [];
-      for (let i = 0; i < 16; i += 2) {
-        parts.push(((data[cursor + i] << 8) | data[cursor + i + 1]).toString(16));
-      }
-      targetHostname = parts.join(":");
-      cursor += 16;
-    } else {
-      webSocket.close(1008, "Unsupported Trojan address type");
-      return;
-    }
+    started = true;
+    await tunnel.open(host, port, data.subarray(start));
+  };
 
-    const targetPort = (data[cursor] << 8) | data[cursor + 1];
-    cursor += 2;
+  const enqueue = (bytes: Uint8Array) => {
+    chain = chain.then(() => onMessage(bytes)).catch(() => shutdown(1008, "error"));
+  };
 
-    if (data[cursor] === 0x0d && data[cursor + 1] === 0x0a) {
-      cursor += 2;
-    }
+  const early = decodeEarlyData(protoHeader);
+  if (early) enqueue(early);
 
-    initialized = true;
-    const outboundHost = resolveOutboundHost(url, config.proxyIp, targetHostname);
-    const tcpSocket = connect({ hostname: outboundHost, port: targetPort });
-    writer = tcpSocket.writable.getWriter();
-
-    const initialPayload = data.slice(cursor);
-    if (initialPayload.byteLength > 0) {
-      await writer.write(initialPayload);
-    }
-
-    (async () => {
-      try {
-        const reader = tcpSocket.readable.getReader();
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value && value.byteLength > 0) {
-            webSocket.send(value);
-          }
-        }
-      } catch {}
-    })();
+  webSocket.addEventListener("message", (e) => {
+    if (typeof e.data === "string") return;
+    enqueue(new Uint8Array(e.data as ArrayBuffer));
   });
+  webSocket.addEventListener("close", () => shutdown());
+  webSocket.addEventListener("error", () => shutdown());
 
-  return new Response(null, {
-    status: 101,
-    webSocket,
-  } as ResponseInit & { webSocket: WebSocket });
+  const init: ResponseInit & { webSocket: WebSocket } = { status: 101, webSocket };
+  if (early && protoHeader) init.headers = { "Sec-WebSocket-Protocol": protoHeader };
+  return new Response(null, init);
 }
