@@ -8,4 +8,4 @@ SUB_PATH = "/sub"
 
 [[kv_namespaces]]
 binding = "CF_GEMINI_KV"
-id = "REPLACE_WITH_KV_ID"
+id = "4fbf011a17994d7b8f5dd238955f1a29"
