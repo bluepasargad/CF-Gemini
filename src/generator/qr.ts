@@ -1,292 +1,324 @@
 /**
- * مولد سبک QR Code به فرمت SVG برای نمایش در پنل مدیریت
- * پشتیبانی از حالت Byte Mode (نسخه 1 تا 6، سطح تصحیح خطا L)
+ * مولد QR Code (Byte mode، سطح تصحیح خطای L، نسخه ۱ تا ۴۰) با خروجی SVG.
+ * اگر متن از ظرفیت نسخه‌ی ۴۰ بیشتر باشد null برمی‌گرداند.
  */
 
-// ظرفیت کاراکتر در Byte Mode برای Error Correction Level L (نسخه 1 تا 6)
-const BYTE_CAPACITY_L = [0, 17, 32, 53, 78, 106, 134];
+const ECC_PER_BLOCK_L = [
+  -1, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28, 28, 28, 30, 30,
+  26, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30,
+];
+const NUM_BLOCKS_L = [
+  -1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 7, 8, 8, 9, 9, 10, 12, 12, 12, 13, 14,
+  15, 16, 17, 18, 19, 19, 20, 21, 22, 24, 25,
+];
 
-// جداول GF(256) برای Reed-Solomon
-const GF_EXP = new Uint8Array(512);
-const GF_LOG = new Uint8Array(256);
-
-(() => {
-  let x = 1;
-  for (let i = 0; i < 255; i++) {
-    GF_EXP[i] = x;
-    GF_LOG[x] = i;
-    x <<= 1;
-    if (x & 0x100) {
-      x ^= 0x11d;
-    }
+function rawModules(ver: number): number {
+  let r = (16 * ver + 128) * ver + 64;
+  if (ver >= 2) {
+    const n = Math.floor(ver / 7) + 2;
+    r -= (25 * n - 10) * n - 55;
+    if (ver >= 7) r -= 36;
   }
-  for (let i = 255; i < 512; i++) {
-    GF_EXP[i] = GF_EXP[i - 255];
-  }
-})();
-
-function gfMul(a: number, b: number): number {
-  if (a === 0 || b === 0) return 0;
-  return GF_EXP[(GF_LOG[a] + GF_LOG[b]) % 255];
+  return r;
 }
 
-function rsGeneratorPoly(ecLen: number): number[] {
-  let poly = [1];
-  for (let i = 0; i < ecLen; i++) {
-    const next = new Array(poly.length + 1).fill(0);
-    const factor = GF_EXP[i];
-    for (let j = 0; j < poly.length; j++) {
-      next[j] ^= poly[j];
-      next[j + 1] ^= gfMul(poly[j], factor);
-    }
-    poly = next;
-  }
-  return poly.slice(1);
+function dataCodewords(ver: number): number {
+  return Math.floor(rawModules(ver) / 8) - ECC_PER_BLOCK_L[ver] * NUM_BLOCKS_L[ver];
 }
 
-function rsEncode(data: number[], ecLen: number): number[] {
-  const gen = rsGeneratorPoly(ecLen);
-  const ecc = new Array(ecLen).fill(0);
-
-  for (const byte of data) {
-    const factor = byte ^ ecc[0];
-    ecc.shift();
-    ecc.push(0);
-    for (let i = 0; i < ecLen; i++) {
-      ecc[i] ^= gfMul(gen[i], factor);
-    }
+// ---- Reed-Solomon روی GF(256) با چندجمله‌ای 0x11D ----
+function gfMul(x: number, y: number): number {
+  let z = 0;
+  for (let i = 7; i >= 0; i--) {
+    z = (z << 1) ^ ((z >>> 7) * 0x11d);
+    z ^= ((y >>> i) & 1) * x;
   }
-  return ecc;
+  return z;
 }
 
-const EC_CODEWORDS_PER_BLOCK_L = [0, 7, 10, 15, 20, 26, 18];
-const NUM_BLOCKS_L = [0, 1, 1, 1, 1, 1, 2];
-
-function getVersionForLength(byteLen: number): number {
-  for (let v = 1; v <= 6; v++) {
-    if (byteLen <= BYTE_CAPACITY_L[v]) {
-      return v;
+function rsDivisor(deg: number): number[] {
+  const r: number[] = new Array(deg).fill(0);
+  r[deg - 1] = 1;
+  let root = 1;
+  for (let i = 0; i < deg; i++) {
+    for (let j = 0; j < deg; j++) {
+      r[j] = gfMul(r[j], root);
+      if (j + 1 < deg) r[j] ^= r[j + 1];
     }
+    root = gfMul(root, 2);
   }
-  return -1;
+  return r;
 }
 
-function createMatrix(text: string): { size: number; modules: boolean[][] } | null {
-  const bytes = Array.from(new TextEncoder().encode(text));
-  const version = getVersionForLength(bytes.length);
-  if (version === -1) return null;
+function rsRemainder(data: number[], div: number[]): number[] {
+  const r: number[] = div.map(() => 0);
+  for (const b of data) {
+    const f = b ^ (r.shift() as number);
+    r.push(0);
+    div.forEach((c, i) => {
+      r[i] ^= gfMul(c, f);
+    });
+  }
+  return r;
+}
 
-  const size = version * 4 + 17;
-  const modules: (boolean | null)[][] = Array.from({ length: size }, () =>
-    Array(size).fill(null)
-  );
-  const isFunction: boolean[][] = Array.from({ length: size }, () =>
-    Array(size).fill(false)
-  );
+function alignPositions(ver: number, size: number): number[] {
+  if (ver === 1) return [];
+  const n = Math.floor(ver / 7) + 2;
+  const step = ver === 32 ? 26 : Math.ceil((ver * 4 + 4) / (n * 2 - 2)) * 2;
+  const res = [6];
+  for (let pos = size - 7; res.length < n; pos -= step) res.splice(1, 0, pos);
+  return res;
+}
 
-  const placeFinder = (row: number, col: number) => {
-    for (let r = -1; r <= 7; r++) {
-      for (let c = -1; c <= 7; c++) {
-        const rr = row + r;
-        const cc = col + c;
-        if (rr < 0 || rr >= size || cc < 0 || cc >= size) continue;
-        const inBox =
-          r >= 0 &&
-          r <= 6 &&
-          c >= 0 &&
-          c <= 6 &&
-          (r === 0 || r === 6 || c === 0 || c === 6 || (r >= 2 && r <= 4 && c >= 2 && c <= 4));
-        modules[rr][cc] = Boolean(inBox);
-        isFunction[rr][cc] = true;
+function penalty(m: boolean[][], n: number): number {
+  let p = 0;
+  let dark = 0;
+  const pats = [
+    [1, 0, 1, 1, 1, 0, 1, 0, 0, 0, 0],
+    [0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 1],
+  ];
+  for (let d = 0; d < 2; d++) {
+    for (let a = 0; a < n; a++) {
+      const get = (b: number) => ((d === 0 ? m[a][b] : m[b][a]) ? 1 : 0);
+      let run = 1;
+      for (let b = 1; b < n; b++) {
+        if (get(b) === get(b - 1)) {
+          run++;
+          if (run === 5) p += 3;
+          else if (run > 5) p++;
+        } else run = 1;
       }
-    }
-  };
-
-  placeFinder(0, 0);
-  placeFinder(size - 7, 0);
-  placeFinder(0, size - 7);
-
-  // Timing patterns
-  for (let i = 8; i < size - 8; i++) {
-    const bit = i % 2 === 0;
-    if (!isFunction[6][i]) {
-      modules[6][i] = bit;
-      isFunction[6][i] = true;
-    }
-    if (!isFunction[i][6]) {
-      modules[i][6] = bit;
-      isFunction[i][6] = true;
-    }
-  }
-
-  // Dark module
-  modules[size - 8][8] = true;
-  isFunction[size - 8][8] = true;
-
-  // Reserve format info area
-  for (let i = 0; i < 8; i++) {
-    if (i < size) {
-      isFunction[8][i] = true;
-      isFunction[i][8] = true;
-    }
-    if (size - 1 - i >= 0) {
-      isFunction[8][size - 1 - i] = true;
-      isFunction[size - 1 - i][8] = true;
-    }
-  }
-
-  // Build bit stream (Byte mode = 0100)
-  const bits: number[] = [];
-  const pushBits = (val: number, len: number) => {
-    for (let i = len - 1; i >= 0; i--) {
-      bits.push((val >>> i) & 1);
-    }
-  };
-
-  pushBits(0b0100, 4);
-  const countBitsLen = version < 10 ? 8 : 16;
-  pushBits(bytes.length, countBitsLen);
-  for (const b of bytes) {
-    pushBits(b, 8);
-  }
-
-  const totalDataCodewords =
-    BYTE_CAPACITY_L[version] + Math.ceil((countBitsLen + 4) / 8);
-  const maxDataBits = totalDataCodewords * 8;
-
-  const terminatorLen = Math.min(4, maxDataBits - bits.length);
-  pushBits(0, terminatorLen);
-  while (bits.length % 8 !== 0) {
-    bits.push(0);
-  }
-
-  const padBytes = [0xec, 0x11];
-  let padIdx = 0;
-  while (bits.length < maxDataBits) {
-    pushBits(padBytes[padIdx % 2], 8);
-    padIdx++;
-  }
-
-  const dataCodewords: number[] = [];
-  for (let i = 0; i < bits.length; i += 8) {
-    let byte = 0;
-    for (let j = 0; j < 8; j++) {
-      byte = (byte << 1) | bits[i + j];
-    }
-    dataCodewords.push(byte);
-  }
-
-  const ecPerBlock = EC_CODEWORDS_PER_BLOCK_L[version];
-  const numBlocks = NUM_BLOCKS_L[version];
-  const blocks: number[][] = [];
-  const eccBlocks: number[][] = [];
-
-  const chunkSize = Math.floor(dataCodewords.length / numBlocks);
-  let offset = 0;
-  for (let b = 0; b < numBlocks; b++) {
-    const currentLen = chunkSize + (b < dataCodewords.length % numBlocks ? 1 : 0);
-    const slice = dataCodewords.slice(offset, offset + currentLen);
-    offset += currentLen;
-    blocks.push(slice);
-    eccBlocks.push(rsEncode(slice, ecPerBlock));
-  }
-
-  const finalCodewords: number[] = [];
-  const maxBlockLen = Math.max(...blocks.map((bl) => bl.length));
-  for (let i = 0; i < maxBlockLen; i++) {
-    for (const bl of blocks) {
-      if (i < bl.length) finalCodewords.push(bl[i]);
-    }
-  }
-  for (let i = 0; i < ecPerBlock; i++) {
-    for (const eb of eccBlocks) {
-      if (i < eb.length) finalCodewords.push(eb[i]);
-    }
-  }
-
-  // Place data bits in zig-zag
-  let bitIndex = 0;
-  const totalBits = finalCodewords.length * 8;
-  let upward = true;
-  for (let col = size - 1; col > 0; col -= 2) {
-    if (col === 6) col--; // skip timing column
-    for (let count = 0; count < size; count++) {
-      const row = upward ? size - 1 - count : count;
-      for (let cOffset = 0; cOffset < 2; cOffset++) {
-        const c = col - cOffset;
-        if (!isFunction[row][c]) {
-          const cwIndex = Math.floor(bitIndex / 8);
-          const bitOffset = 7 - (bitIndex % 8);
-          const dark =
-            cwIndex < finalCodewords.length
-              ? ((finalCodewords[cwIndex] >>> bitOffset) & 1) === 1
-              : false;
-          modules[row][c] = dark;
-          bitIndex++;
+      for (let b = 0; b + 11 <= n; b++) {
+        for (const pt of pats) {
+          let ok = true;
+          for (let k = 0; k < 11; k++) {
+            if (get(b + k) !== pt[k]) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) p += 40;
         }
       }
     }
-    upward = !upward;
-    if (bitIndex >= totalBits) break;
   }
-
-  // Mask 0: (row + col) % 2 === 0
-  for (let r = 0; r < size; r++) {
-    for (let c = 0; c < size; c++) {
-      if (!isFunction[r][c] && (r + c) % 2 === 0) {
-        modules[r][c] = !modules[r][c];
+  for (let y = 0; y < n; y++) {
+    for (let x = 0; x < n; x++) {
+      if (m[y][x]) dark++;
+      if (x + 1 < n && y + 1 < n) {
+        const c = m[y][x];
+        if (c === m[y][x + 1] && c === m[y + 1][x] && c === m[y + 1][x + 1]) p += 3;
       }
     }
   }
-
-  // Format info for ECC Level L (01) and Mask 0 (000) -> 01000 -> BCH value 0x77c0
-  const formatBits = 0x77c0;
-  for (let i = 0; i < 15; i++) {
-    const dark = ((formatBits >>> (14 - i)) & 1) === 1;
-    if (i < 6) {
-      modules[8][i] = dark;
-    } else if (i === 6) {
-      modules[8][7] = dark;
-    } else if (i === 7) {
-      modules[8][8] = dark;
-    } else if (i === 8) {
-      modules[7][8] = dark;
-    } else {
-      modules[14 - i][8] = dark;
-    }
-
-    if (i < 8) {
-      modules[size - 1 - i][8] = dark;
-    } else {
-      modules[8][size - 15 + i] = dark;
-    }
-  }
-
-  return {
-    size,
-    modules: modules.map((row) => row.map((cell) => Boolean(cell))),
-  };
+  const total = n * n;
+  p += (Math.ceil(Math.abs(dark * 20 - total * 10) / total) - 1) * 10;
+  return p;
 }
 
-export function generateQrSvg(text: string, cellSize = 6, margin = 4): string {
-  const matrix = createMatrix(text);
-  if (!matrix) {
-    return `<div style="padding:12px;border:1px dashed #666;border-radius:8px;font-size:12px;">لینک برای QR کوتاه/فشرده نیست؛ از دکمه کپی استفاده کنید.</div>`;
+function maskTest(mask: number, x: number, y: number): boolean {
+  switch (mask) {
+    case 0: return (x + y) % 2 === 0;
+    case 1: return y % 2 === 0;
+    case 2: return x % 3 === 0;
+    case 3: return (x + y) % 3 === 0;
+    case 4: return (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0;
+    case 5: return ((x * y) % 2) + ((x * y) % 3) === 0;
+    case 6: return ((((x * y) % 2) + ((x * y) % 3)) % 2) === 0;
+    default: return ((((x + y) % 2) + ((x * y) % 3)) % 2) === 0;
+  }
+}
+
+function encode(text: string): boolean[][] | null {
+  const bytes = Array.from(new TextEncoder().encode(text));
+
+  let ver = 0;
+  for (let v = 1; v <= 40; v++) {
+    const cc = v < 10 ? 8 : 16;
+    if (4 + cc + bytes.length * 8 <= dataCodewords(v) * 8) {
+      ver = v;
+      break;
+    }
+  }
+  if (!ver) return null;
+
+  // --- بیت‌های داده ---
+  const bits: number[] = [];
+  const put = (val: number, len: number) => {
+    for (let i = len - 1; i >= 0; i--) bits.push((val >>> i) & 1);
+  };
+  put(0b0100, 4);
+  put(bytes.length, ver < 10 ? 8 : 16);
+  bytes.forEach((b) => put(b, 8));
+  const cap = dataCodewords(ver) * 8;
+  put(0, Math.min(4, cap - bits.length));
+  while (bits.length % 8) bits.push(0);
+  for (let pad = 0xec; bits.length < cap; pad ^= 0xec ^ 0x11) put(pad, 8);
+
+  const data: number[] = [];
+  for (let i = 0; i < bits.length; i += 8) {
+    let b = 0;
+    for (let j = 0; j < 8; j++) b = (b << 1) | bits[i + j];
+    data.push(b);
   }
 
-  const totalUnits = matrix.size + margin * 2;
-  const pxSize = totalUnits * cellSize;
-  const rects: string[] = [];
+  // --- ECC و درهم‌سازی بلوک‌ها ---
+  const nb = NUM_BLOCKS_L[ver];
+  const eccLen = ECC_PER_BLOCK_L[ver];
+  const raw = Math.floor(rawModules(ver) / 8);
+  const nShort = nb - (raw % nb);
+  const shortLen = Math.floor(raw / nb);
+  const div = rsDivisor(eccLen);
+  const blocks: number[][] = [];
+  for (let i = 0, k = 0; i < nb; i++) {
+    const dat = data.slice(k, k + shortLen - eccLen + (i < nShort ? 0 : 1));
+    k += dat.length;
+    const ecc = rsRemainder(dat, div);
+    if (i < nShort) dat.push(0);
+    blocks.push(dat.concat(ecc));
+  }
+  const all: number[] = [];
+  for (let i = 0; i < blocks[0].length; i++) {
+    blocks.forEach((bl, j) => {
+      if (i !== shortLen - eccLen || j >= nShort) all.push(bl[i]);
+    });
+  }
 
-  for (let r = 0; r < matrix.size; r++) {
-    for (let c = 0; c < matrix.size; c++) {
-      if (matrix.modules[r][c]) {
-        const x = (c + margin) * cellSize;
-        const y = (r + margin) * cellSize;
-        rects.push(`<rect x="${x}" y="${y}" width="${cellSize}" height="${cellSize}" fill="#000"/>`);
+  // --- ماتریس و الگوهای ثابت ---
+  const size = ver * 4 + 17;
+  const m: boolean[][] = Array.from({ length: size }, () => Array(size).fill(false));
+  const fn: boolean[][] = Array.from({ length: size }, () => Array(size).fill(false));
+  const setF = (x: number, y: number, dark: boolean) => {
+    m[y][x] = dark;
+    fn[y][x] = true;
+  };
+
+  for (let i = 0; i < size; i++) {
+    setF(6, i, i % 2 === 0);
+    setF(i, 6, i % 2 === 0);
+  }
+
+  const finder = (cx: number, cy: number) => {
+    for (let dy = -4; dy <= 4; dy++) {
+      for (let dx = -4; dx <= 4; dx++) {
+        const d = Math.max(Math.abs(dx), Math.abs(dy));
+        const x = cx + dx;
+        const y = cy + dy;
+        if (x >= 0 && x < size && y >= 0 && y < size) setF(x, y, d !== 2 && d !== 4);
+      }
+    }
+  };
+  finder(3, 3);
+  finder(size - 4, 3);
+  finder(3, size - 4);
+
+  const ap = alignPositions(ver, size);
+  const last = ap.length - 1;
+  for (let i = 0; i < ap.length; i++) {
+    for (let j = 0; j < ap.length; j++) {
+      if ((i === 0 && j === 0) || (i === 0 && j === last) || (i === last && j === 0)) continue;
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          setF(ap[i] + dx, ap[j] + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+        }
       }
     }
   }
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${pxSize} ${pxSize}" width="${pxSize}" height="${pxSize}" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#fff"/>${rects.join("")}</svg>`;
+  const drawFormat = (mask: number) => {
+    const d = (1 << 3) | mask; // سطح L = 01
+    let rem = d;
+    for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >>> 9) * 0x537);
+    const bits15 = ((d << 10) | rem) ^ 0x5412;
+    const bit = (i: number) => ((bits15 >>> i) & 1) !== 0;
+    for (let i = 0; i <= 5; i++) setF(8, i, bit(i));
+    setF(8, 7, bit(6));
+    setF(8, 8, bit(7));
+    setF(7, 8, bit(8));
+    for (let i = 9; i < 15; i++) setF(14 - i, 8, bit(i));
+    for (let i = 0; i < 8; i++) setF(size - 1 - i, 8, bit(i));
+    for (let i = 8; i < 15; i++) setF(8, size - 15 + i, bit(i));
+    setF(8, size - 8, true);
+  };
+  drawFormat(0);
+
+  if (ver >= 7) {
+    let rem = ver;
+    for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1f25);
+    const vb = (ver << 12) | rem;
+    for (let i = 0; i < 18; i++) {
+      const c = ((vb >>> i) & 1) !== 0;
+      const a = size - 11 + (i % 3);
+      const b = Math.floor(i / 3);
+      setF(a, b, c);
+      setF(b, a, c);
+    }
+  }
+
+  // --- جای‌گذاری کدوردها (زیگزاگ) ---
+  let idx = 0;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let vert = 0; vert < size; vert++) {
+      for (let j = 0; j < 2; j++) {
+        const x = right - j;
+        const up = ((right + 1) & 2) === 0;
+        const y = up ? size - 1 - vert : vert;
+        if (!fn[y][x] && idx < all.length * 8) {
+          m[y][x] = ((all[idx >>> 3] >>> (7 - (idx & 7))) & 1) !== 0;
+          idx++;
+        }
+      }
+    }
+  }
+
+  // --- انتخاب بهترین mask ---
+  const applyMask = (mask: number) => {
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        if (!fn[y][x] && maskTest(mask, x, y)) m[y][x] = !m[y][x];
+      }
+    }
+  };
+  let best = 0;
+  let bestPen = Infinity;
+  for (let k = 0; k < 8; k++) {
+    applyMask(k);
+    drawFormat(k);
+    const p = penalty(m, size);
+    if (p < bestPen) {
+      bestPen = p;
+      best = k;
+    }
+    applyMask(k);
+  }
+  applyMask(best);
+  drawFormat(best);
+  return m;
+}
+
+/** SVG برمی‌گرداند؛ اگر متن خیلی بلند باشد null */
+export function generateQrSvg(text: string, margin = 4): string | null {
+  const m = encode(text);
+  if (!m) return null;
+  const n = m.length;
+  const dim = n + margin * 2;
+  let d = "";
+  for (let y = 0; y < n; y++) {
+    let x = 0;
+    while (x < n) {
+      if (!m[y][x]) {
+        x++;
+        continue;
+      }
+      const s = x;
+      while (x < n && m[y][x]) x++;
+      d += `M${s + margin},${y + margin}h${x - s}v1h-${x - s}z`;
+    }
+  }
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${dim} ${dim}" shape-rendering="crispEdges">` +
+    `<rect width="${dim}" height="${dim}" fill="#fff"/><path d="${d}" fill="#000"/></svg>`
+  );
 }
