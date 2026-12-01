@@ -21,7 +21,11 @@ async function evpBytesToKey(password: string, len: number): Promise<Uint8Array>
 }
 
 // HKDF-SHA1 با info = "ss-subkey"
-async function deriveSubKey(master: Uint8Array, salt: Uint8Array, len: number): Promise<CryptoKey> {
+async function deriveSubKey(
+  master: Uint8Array,
+  salt: Uint8Array,
+  len: number
+): Promise<CryptoKey> {
   const base = await crypto.subtle.importKey("raw", master, "HKDF", false, ["deriveBits"]);
   const bits = await crypto.subtle.deriveBits(
     { name: "HKDF", hash: "SHA-1", salt, info: new TextEncoder().encode("ss-subkey") },
@@ -68,23 +72,17 @@ export async function handleShadowsocksWebSocket(
   request: Request,
   webSocket: WebSocket,
   config: ProxyConfig
-): Promise<Response> {
+): Promise<void> {
   const url = new URL(request.url);
   const proxyIp = pickProxyIp(url, config.proxyIp);
   const protoHeader = request.headers.get("sec-websocket-protocol");
 
   webSocket.accept();
 
-  const respond = (early?: Uint8Array | null) => {
-    const init: ResponseInit & { webSocket: WebSocket } = { status: 101, webSocket };
-    if (early && protoHeader) init.headers = { "Sec-WebSocket-Protocol": protoHeader };
-    return new Response(null, init);
-  };
-
   const keyLen = KEY_SIZE[config.ssCipher];
   if (!config.enableShadowsocks || !keyLen) {
     webSocket.close(1008, "disabled or unsupported cipher");
-    return respond();
+    return;
   }
 
   const master = await evpBytesToKey(config.ssPassword, keyLen);
@@ -115,7 +113,9 @@ export async function handleShadowsocksWebSocket(
   const tunnel = new Tunnel(webSocket, proxyIp, undefined, sendToClient);
 
   const shutdown = (code = 1000, reason = "") => {
-    try { webSocket.close(code, reason); } catch {}
+    try {
+      webSocket.close(code, reason);
+    } catch {}
     tunnel.close();
   };
 
@@ -167,6 +167,4 @@ export async function handleShadowsocksWebSocket(
   });
   webSocket.addEventListener("close", () => shutdown());
   webSocket.addEventListener("error", () => shutdown());
-
-  return respond(early);
 }
