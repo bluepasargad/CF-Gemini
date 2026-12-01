@@ -1,4 +1,4 @@
-import { ProxyConfig, normalizeConfig } from "../config/defaults";
+import { ProxyConfig, normalizeConfig, isUnset } from "../config/defaults";
 
 export interface GeneratedLinks {
   vless?: string;
@@ -9,99 +9,87 @@ export interface GeneratedLinks {
   subscriptionBase64: string;
 }
 
-function buildWsPathWithProxy(config: ProxyConfig): string {
-  const base = config.wsPath === "/" ? "/" : config.wsPath.replace(/\/+$/, "");
+type Proto = "vless" | "trojan" | "ss";
+
+// proto در path قرار می‌گیرد تا index.ts هندلر درست را انتخاب کند
+function buildWsPath(cfg: ProxyConfig, proto: Proto): string {
+  const base = cfg.wsPath === "/" ? "/" : cfg.wsPath.replace(/\/+$/, "");
   const params = new URLSearchParams();
+  if (cfg.proxyIp) params.set("proxyip", cfg.proxyIp);
+  if (cfg.earlyData > 0) params.set("ed", String(cfg.earlyData));
+  params.set("proto", proto);
+  return `${base}?${params.toString()}`;
+}
 
-  if (config.proxyIp) {
-    params.set("proxyip", config.proxyIp);
-  }
-  if (config.earlyData > 0) {
-    params.set("ed", String(config.earlyData));
-  }
-
-  const query = params.toString();
-  return query ? `${base}?${query}` : base;
+function wsQuery(cfg: ProxyConfig, proto: Proto, extra: string[] = []): string {
+  return [
+    ...extra,
+    `path=${encodeURIComponent(buildWsPath(cfg, proto))}`,
+    `security=tls`,
+    `type=ws`,
+    `host=${encodeURIComponent(cfg.workerHost)}`,
+    `sni=${encodeURIComponent(cfg.sni)}`,
+    `alpn=${encodeURIComponent("http/1.1")}`,
+    `fp=chrome`,
+  ].join("&");
 }
 
 export function buildVlessLink(cfg: ProxyConfig): string {
-  const pathEncoded = encodeURIComponent(buildWsPathWithProxy(cfg));
-  const query = [
-    `path=${pathEncoded}`,
-    `security=tls`,
-    `encryption=none`,
-    `type=ws`,
-    `host=${encodeURIComponent(cfg.workerHost)}`,
-    `sni=${encodeURIComponent(cfg.sni)}`,
-  ].join("&");
-
+  const q = wsQuery(cfg, "vless", [`encryption=none`]);
   const remark = encodeURIComponent(`CF-Gemini-VLESS-${cfg.cleanIp}`);
-  return `vless://${cfg.uuid}@${cfg.cleanIp}:${cfg.port}?${query}#${remark}`;
+  return `vless://${cfg.uuid}@${cfg.cleanIp}:${cfg.port}?${q}#${remark}`;
 }
 
 export function buildTrojanLink(cfg: ProxyConfig): string {
-  const pathEncoded = encodeURIComponent(buildWsPathWithProxy(cfg));
-  const query = [
-    `path=${pathEncoded}`,
-    `security=tls`,
-    `type=ws`,
-    `host=${encodeURIComponent(cfg.workerHost)}`,
-    `sni=${encodeURIComponent(cfg.sni)}`,
-  ].join("&");
-
+  const q = wsQuery(cfg, "trojan");
   const remark = encodeURIComponent(`CF-Gemini-Trojan-${cfg.cleanIp}`);
-  return `trojan://${encodeURIComponent(cfg.trojanPassword)}@${cfg.cleanIp}:${cfg.port}?${query}#${remark}`;
+  return `trojan://${encodeURIComponent(cfg.trojanPassword)}@${cfg.cleanIp}:${cfg.port}?${q}#${remark}`;
 }
 
+// طبق SIP003، کاراکترهای \ ; = در مقدار گزینه‌ها باید escape شوند
+const sip003Escape = (s: string) => s.replace(/[\\;=]/g, (m) => "\\" + m);
+
 export function buildShadowsocksLink(cfg: ProxyConfig): string {
-  const userInfo = `${cfg.ssCipher}:${cfg.ssPassword}`;
-  const encodedUserInfo = toBase64UrlSafe(userInfo);
-  const pathEncoded = encodeURIComponent(buildWsPathWithProxy(cfg));
+  const userInfo = toBase64UrlSafe(`${cfg.ssCipher}:${cfg.ssPassword}`);
+  const path = buildWsPath(cfg, "ss");
 
-  // پارامتر plugin به‌صورت استاندارد برای WS+TLS در کلاینت‌های سازگار
-  const pluginParam = encodeURIComponent(
-    `v2ray-plugin;tls;host=${cfg.workerHost};path=${buildWsPathWithProxy(cfg)}`
+  // v2ray-plugin: mux=0 ضروری است چون سرور ما mux نمی‌فهمد
+  const plugin = encodeURIComponent(
+    `v2ray-plugin;tls;mux=0;host=${sip003Escape(cfg.workerHost)};path=${sip003Escape(path)}`
   );
+  // پارامترهای سبک Xray (برای v2rayN و مشابه) کنار plugin
+  const q = `plugin=${plugin}&${wsQuery(cfg, "ss")}`;
   const remark = encodeURIComponent(`CF-Gemini-SS-${cfg.cleanIp}`);
-
-  return `ss://${encodedUserInfo}@${cfg.cleanIp}:${cfg.port}?plugin=${pluginParam}&ws_path=${pathEncoded}#${remark}`;
+  return `ss://${userInfo}@${cfg.cleanIp}:${cfg.port}/?${q}#${remark}`;
 }
 
 function toBase64UrlSafe(input: string): string {
-  const bytes = new TextEncoder().encode(input);
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return toBase64Standard(input).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 function toBase64Standard(input: string): string {
   const bytes = new TextEncoder().encode(input);
   let binary = "";
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
   return btoa(binary);
 }
 
-export function generateAllLinks(rawConfig?: Partial<ProxyConfig>): GeneratedLinks {
-  const cfg = normalizeConfig(rawConfig);
-  const links: GeneratedLinks = {
-    all: [],
-    subscriptionPlain: "",
-    subscriptionBase64: "",
-  };
+export function generateAllLinks(
+  rawConfig?: Partial<ProxyConfig>,
+  fallbackHost = ""
+): GeneratedLinks {
+  const cfg = normalizeConfig(rawConfig, fallbackHost);
+  const links: GeneratedLinks = { all: [], subscriptionPlain: "", subscriptionBase64: "" };
 
-  if (cfg.enableVless) {
+  if (cfg.enableVless && !isUnset(cfg.uuid)) {
     links.vless = buildVlessLink(cfg);
     links.all.push(links.vless);
   }
-  if (cfg.enableTrojan) {
+  if (cfg.enableTrojan && !isUnset(cfg.trojanPassword)) {
     links.trojan = buildTrojanLink(cfg);
     links.all.push(links.trojan);
   }
-  if (cfg.enableShadowsocks) {
+  if (cfg.enableShadowsocks && !isUnset(cfg.ssPassword)) {
     links.shadowsocks = buildShadowsocksLink(cfg);
     links.all.push(links.shadowsocks);
   }
