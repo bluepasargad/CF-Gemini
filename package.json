@@ -1,0 +1,16 @@
+{
+  "name": "cf-gemini",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Modular Cloudflare Worker for VLESS, Trojan, and Shadowsocks over WebSocket with dynamic panel, subscription, and QR generator for Gemini access.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260301.0",
+    "typescript": "^5.7.2",
+    "wrangler": "^3.99.0"
+  }
+}
