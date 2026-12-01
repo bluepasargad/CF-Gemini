@@ -1,99 +1,107 @@
-export type SsCipher = "aes-128-gcm" | "aes-256-gcm" | "chacha20-ietf-poly1305";
+export type SsCipher = "aes-128-gcm" | "aes-256-gcm";
+export const SS_CIPHERS: SsCipher[] = ["aes-128-gcm", "aes-256-gcm"];
 
 export interface ProxyConfig {
-  // امنیتی و دسترسی به پنل و ساب
   panelToken: string;
   subToken: string;
 
-  // هویت کاربران و پروتکل‌ها
   uuid: string;
   trojanPassword: string;
   ssPassword: string;
   ssCipher: SsCipher;
 
-  // فعال بودن پروتکل‌ها
   enableVless: boolean;
   enableTrojan: boolean;
   enableShadowsocks: boolean;
 
-  // تنظیمات مسیر کلودفلر و جمینی (قابل تغییر در پنل بدون نیاز به ویرایش کد)
   workerHost: string;
   sni: string;
-  cleanIp: string;        // آدرس ورودی (مثلا Clean IP کلودفلر مثل 104.24.67.4)
-  port: number;           // پورت اتصال (مثلا 443)
-  proxyIp: string;        // آی‌پی خروجی اصلی برای عبور از محدودیت جمینی
-  backupProxyIps: string[]; // لیست پروکسی آی‌پی‌های جایگزین برای سوئیچ سریع
-  wsPath: string;         // مسیر WebSocket
-  earlyData: number;      // مقدار ed برای WebSocket (مثلا 2560)
+  cleanIp: string;
+  port: number;
+  proxyIp: string;
+  backupProxyIps: string[];
+  wsPath: string;
+  earlyData: number;
 }
 
-export const DEFAULT_CONFIG: ProxyConfig = {
-  panelToken: "change-me-panel-token",
-  subToken: "change-me-sub-token",
+// مقدار خالی یا "change-me..." یعنی تنظیم نشده
+export function isUnset(v?: string | null): boolean {
+  const s = (v ?? "").trim();
+  return s === "" || s.startsWith("change-me");
+}
 
-  uuid: "f5e02a70-593c-4037-926d-8576c5884874",
-  trojanPassword: "change-me-trojan-password",
-  ssPassword: "change-me-ss-password",
-  ssCipher: "aes-128-gcm",
+// عمداً هیچ رمز یا UUID واقعی در کد نیست (ریپو public است)
+export const DEFAULT_CONFIG: ProxyConfig = {
+  panelToken: "",
+  subToken: "",
+
+  uuid: "",
+  trojanPassword: "",
+  ssPassword: "",
+  ssCipher: "aes-256-gcm",
 
   enableVless: true,
   enableTrojan: true,
   enableShadowsocks: true,
 
-  workerHost: "user-svc-f053eb-edg.mlm-0b81ee30.workers.dev",
-  sni: "user-svc-f053eb-edg.mlm-0b81ee30.workers.dev",
-  cleanIp: "104.24.67.4",
+  workerHost: "",
+  sni: "",
+  cleanIp: "",
   port: 443,
-  proxyIp: "84.235.245.65",
-  backupProxyIps: ["84.235.245.65"],
+  proxyIp: "",
+  backupProxyIps: [],
   wsPath: "/",
   earlyData: 2560,
 };
 
+const str = (v: unknown) => String(v ?? "").trim();
+
 /**
- * استانداردسازی تنظیمات ورودی از پنل:
- * 1) حروف بزرگ در host و sni را به کوچک تبدیل می‌کند تا خطای handshake رخ ندهد.
- * 2) پورت و earlyData را به عدد معتبر محدود می‌کند.
+ * استانداردسازی تنظیمات:
+ * - host و sni به حروف کوچک
+ * - اگر workerHost خالی بود از fallbackHost (دامنه‌ی فعلی Worker) استفاده می‌شود
+ * - پورت و earlyData عدد معتبر
+ * - cipher فقط یکی از دو حالت AES-GCM (ChaCha20 در Web Crypto نیست)
  */
-export function normalizeConfig(partial?: Partial<ProxyConfig>): ProxyConfig {
-  const merged: ProxyConfig = {
-    ...DEFAULT_CONFIG,
-    ...(partial || {}),
-  };
+export function normalizeConfig(
+  partial?: Partial<ProxyConfig>,
+  fallbackHost = ""
+): ProxyConfig {
+  const merged: ProxyConfig = { ...DEFAULT_CONFIG, ...(partial || {}) };
 
-  const normalizedHost = (merged.workerHost || DEFAULT_CONFIG.workerHost)
-    .trim()
-    .toLowerCase();
-  const normalizedSni = (merged.sni || normalizedHost).trim().toLowerCase();
+  const host = str(merged.workerHost || fallbackHost).toLowerCase();
+  const sni = str(merged.sni || host).toLowerCase();
 
-  let rawPath = (merged.wsPath || "/").trim();
-  if (!rawPath.startsWith("/")) {
-    rawPath = "/" + rawPath;
-  }
+  let path = str(merged.wsPath) || "/";
+  if (!path.startsWith("/")) path = "/" + path;
 
-  const cleanPort =
-    Number.isInteger(merged.port) && merged.port >= 1 && merged.port <= 65535
-      ? merged.port
-      : DEFAULT_CONFIG.port;
-
-  const cleanEd =
-    Number.isInteger(merged.earlyData) && merged.earlyData >= 0
-      ? merged.earlyData
-      : DEFAULT_CONFIG.earlyData;
+  const port = Number(merged.port);
+  const ed = Number(merged.earlyData);
 
   const backups = Array.isArray(merged.backupProxyIps)
-    ? merged.backupProxyIps.map((ip) => ip.trim()).filter(Boolean)
-    : DEFAULT_CONFIG.backupProxyIps;
+    ? merged.backupProxyIps.map(str).filter(Boolean)
+    : [];
 
   return {
     ...merged,
-    workerHost: normalizedHost,
-    sni: normalizedSni,
-    cleanIp: (merged.cleanIp || DEFAULT_CONFIG.cleanIp).trim(),
-    proxyIp: (merged.proxyIp || DEFAULT_CONFIG.proxyIp).trim(),
+    panelToken: str(merged.panelToken),
+    subToken: str(merged.subToken),
+    uuid: str(merged.uuid),
+    trojanPassword: str(merged.trojanPassword),
+    ssPassword: str(merged.ssPassword),
+    ssCipher: SS_CIPHERS.includes(merged.ssCipher as SsCipher)
+      ? (merged.ssCipher as SsCipher)
+      : "aes-256-gcm",
+    enableVless: Boolean(merged.enableVless),
+    enableTrojan: Boolean(merged.enableTrojan),
+    enableShadowsocks: Boolean(merged.enableShadowsocks),
+    workerHost: host,
+    sni,
+    cleanIp: str(merged.cleanIp) || host,
+    proxyIp: str(merged.proxyIp),
     backupProxyIps: backups,
-    wsPath: rawPath,
-    port: cleanPort,
-    earlyData: cleanEd,
+    wsPath: path,
+    port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 443,
+    earlyData: Number.isInteger(ed) && ed >= 0 ? ed : 2560,
   };
 }
