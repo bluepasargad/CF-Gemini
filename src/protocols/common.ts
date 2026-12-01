@@ -6,82 +6,108 @@ export interface TargetAddress {
   headerLength: number;
 }
 
-/**
- * استخراج proxyip از URL درخواست (اولویت با query، سپس config)
- */
-export function resolveOutboundHost(
-  requestUrl: URL,
-  defaultProxyIp: string,
-  targetHost: string
-): string {
-  const fromQuery = requestUrl.searchParams.get("proxyip")?.trim();
-  if (fromQuery) return fromQuery;
-  if (defaultProxyIp && defaultProxyIp.trim().length > 0) {
-    return defaultProxyIp.trim();
-  }
-  return targetHost;
+export const cat = (...a: Uint8Array[]) => {
+  const o = new Uint8Array(a.reduce((n, x) => n + x.length, 0));
+  let p = 0;
+  for (const x of a) { o.set(x, p); p += x.length; }
+  return o;
+};
+
+// ATYP(1) + ADDR + PORT(2) — فرمت مشترک Trojan و Shadowsocks
+export function parseSocksAddr(d: Uint8Array, c: number) {
+  const atyp = d[c++];
+  let host: string;
+  if (atyp === 0x01) { host = Array.from(d.subarray(c, c + 4)).join("."); c += 4; }
+  else if (atyp === 0x03) { const n = d[c++]; host = new TextDecoder().decode(d.subarray(c, c + n)); c += n; }
+  else if (atyp === 0x04) {
+    const p: string[] = [];
+    for (let i = 0; i < 16; i += 2) p.push(((d[c + i] << 8) | d[c + i + 1]).toString(16));
+    host = p.join(":"); c += 16;
+  } else throw new Error("bad atyp");
+  const port = (d[c] << 8) | d[c + 1];
+  return { host, port, next: c + 2 };
 }
 
-/**
- * باز کردن سوکت TCP به مقصد یا Proxy IP و برقراری پل دوطرفه با WebSocket
- */
-export async function bridgeWebSocketToTcp(
-  webSocket: WebSocket,
-  outboundHost: string,
-  outboundPort: number,
-  initialPayload?: Uint8Array
-): Promise<void> {
-  webSocket.accept();
+// Proxy IP فقط به‌عنوان fallback؛ اولویت با query، بعد config
+export function pickProxyIp(url: URL, defaultProxyIp: string): string | undefined {
+  const q = url.searchParams.get("proxyip")?.trim();
+  if (q) return q;
+  const d = defaultProxyIp?.trim();
+  return d || undefined;
+}
 
-  const tcpSocket = connect({
-    hostname: outboundHost,
-    port: outboundPort,
-  });
+// Early data از هدر Sec-WebSocket-Protocol (base64url)
+export function decodeEarlyData(h: string | null): Uint8Array | null {
+  if (!h) return null;
+  try {
+    const bin = atob(h.replace(/-/g, "+").replace(/_/g, "/"));
+    return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+  } catch { return null; }
+}
 
-  const writer = tcpSocket.writable.getWriter();
+export class Tunnel {
+  private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
+  private socket: Socket | null = null;
+  private prefix: Uint8Array | null;
+  private done = false;
 
-  if (initialPayload && initialPayload.byteLength > 0) {
-    await writer.write(initialPayload);
+  constructor(
+    private ws: WebSocket,
+    private proxyIp?: string,
+    prefix?: Uint8Array,
+    private send: (b: Uint8Array) => void | Promise<void> = (b) => ws.send(b)
+  ) { this.prefix = prefix ?? null; }
+
+  private async attach(host: string, port: number, first: Uint8Array) {
+    const s = connect({ hostname: host, port });
+    await s.opened;
+    this.socket = s;
+    this.writer = s.writable.getWriter();
+    if (first.byteLength) await this.writer.write(first);
+    return s;
   }
 
-  // از WebSocket به TCP
-  webSocket.addEventListener("message", async (event) => {
+  // true یعنی دست‌کم یک بایت از مقصد رسید
+  private async pump(s: Socket): Promise<boolean> {
+    let got = false;
+    const reader = s.readable.getReader();
     try {
-      if (event.data instanceof ArrayBuffer) {
-        await writer.write(new Uint8Array(event.data));
-      } else if (typeof event.data === "string") {
-        await writer.write(new TextEncoder().encode(event.data));
-      }
-    } catch {
-      try {
-        webSocket.close(1011, "TCP write error");
-      } catch {}
-    }
-  });
-
-  webSocket.addEventListener("close", async () => {
-    try {
-      await writer.close();
-    } catch {}
-  });
-
-  // از TCP به WebSocket
-  (async () => {
-    try {
-      const reader = tcpSocket.readable.getReader();
-      while (true) {
+      while (!this.done) {
         const { done, value } = await reader.read();
         if (done) break;
-        if (value && value.byteLength > 0) {
-          webSocket.send(value);
-        }
+        if (!value?.byteLength) continue;
+        got = true;
+        if (this.prefix) { await this.send(cat(this.prefix, value)); this.prefix = null; }
+        else await this.send(value);
       }
-    } catch {
-      // خطای احتمالی بسته‌شدن سوکت از سمت مقصد
-    } finally {
-      try {
-        webSocket.close(1000, "Stream closed");
-      } catch {}
+    } catch {}
+    return got;
+  }
+
+  async open(host: string, port: number, first: Uint8Array) {
+    const direct = await this.attach(host, port, first).catch(() => null);
+    if (direct) {
+      this.pump(direct).then(async (got) => {
+        if (got || !this.proxyIp || this.done) return this.close();
+        try {
+          const p = await this.attach(this.proxyIp, port, first);
+          await this.pump(p);
+        } catch {}
+        this.close();
+      });
+      return;
     }
-  })();
+    if (!this.proxyIp) throw new Error("connect failed");
+    const p = await this.attach(this.proxyIp, port, first);
+    this.pump(p).then(() => this.close());
+  }
+
+  write(data: Uint8Array) { return this.writer ? this.writer.write(data) : Promise.resolve(); }
+
+  close() {
+    if (this.done) return;
+    this.done = true;
+    try { this.ws.close(); } catch {}
+    try { this.socket?.close(); } catch {}
+  }
 }
