@@ -6,7 +6,7 @@ export async function handleTrojanWebSocket(
   request: Request,
   webSocket: WebSocket,
   config: ProxyConfig
-): Promise<Response> {
+): Promise<void> {
   const url = new URL(request.url);
   const proxyIp = pickProxyIp(url, config.proxyIp);
   const protoHeader = request.headers.get("sec-websocket-protocol");
@@ -19,7 +19,9 @@ export async function handleTrojanWebSocket(
   let chain: Promise<void> = Promise.resolve();
 
   const shutdown = (code = 1000, reason = "") => {
-    try { webSocket.close(code, reason); } catch {}
+    try {
+      webSocket.close(code, reason);
+    } catch {}
     tunnel.close();
   };
 
@@ -29,7 +31,7 @@ export async function handleTrojanWebSocket(
       return;
     }
 
-    // 56 هگز + CRLF + CMD + ATYP + حداقل آدرس/پورت
+    // 56 بایت هگز + CRLF + CMD + ATYP + حداقل آدرس/پورت
     if (data.byteLength < 62) throw new Error("short");
 
     const received = new TextDecoder().decode(data.subarray(0, 56)).toLowerCase();
@@ -58,8 +60,4 @@ export async function handleTrojanWebSocket(
   });
   webSocket.addEventListener("close", () => shutdown());
   webSocket.addEventListener("error", () => shutdown());
-
-  const init: ResponseInit & { webSocket: WebSocket } = { status: 101, webSocket };
-  if (early && protoHeader) init.headers = { "Sec-WebSocket-Protocol": protoHeader };
-  return new Response(null, init);
 }
