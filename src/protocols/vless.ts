@@ -1,5 +1,6 @@
+import { connect } from "cloudflare:sockets";
 import { ProxyConfig } from "../config/defaults";
-import { bridgeWebSocketToTcp, resolveOutboundHost, TargetAddress } from "./common";
+import { resolveOutboundHost, TargetAddress } from "./common";
 
 function uuidToBytes(uuid: string): Uint8Array | null {
   const hex = uuid.replace(/-/g, "").trim();
@@ -30,12 +31,10 @@ function parseVlessHeader(buf: Uint8Array, expectedUuid: string): TargetAddress 
   let hostname = "";
 
   if (addrType === 1) {
-    // IPv4
     if (buf.byteLength < cursor + 4) return null;
     hostname = Array.from(buf.slice(cursor, cursor + 4)).join(".");
     cursor += 4;
   } else if (addrType === 2) {
-    // Domain
     if (buf.byteLength < cursor + 1) return null;
     const domainLen = buf[cursor];
     cursor += 1;
@@ -43,7 +42,6 @@ function parseVlessHeader(buf: Uint8Array, expectedUuid: string): TargetAddress 
     hostname = new TextDecoder().decode(buf.slice(cursor, cursor + domainLen));
     cursor += domainLen;
   } else if (addrType === 3) {
-    // IPv6
     if (buf.byteLength < cursor + 16) return null;
     const parts: string[] = [];
     for (let i = 0; i < 16; i += 2) {
@@ -65,64 +63,58 @@ export async function handleVlessWebSocket(
 ): Promise<Response> {
   const url = new URL(request.url);
   let initialized = false;
+  let writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
 
   webSocket.accept();
 
   webSocket.addEventListener("message", async (event) => {
-    if (initialized) return;
-    if (!(event.data instanceof ArrayBuffer)) return;
+    try {
+      if (!(event.data instanceof ArrayBuffer)) return;
+      const data = new Uint8Array(event.data);
 
-    const data = new Uint8Array(event.data);
-    const parsed = parseVlessHeader(data, config.uuid);
-    if (!parsed) {
-      webSocket.close(1008, "Invalid VLESS header");
-      return;
-    }
-
-    initialized = true;
-    const outboundHost = resolveOutboundHost(url, config.proxyIp, parsed.hostname);
-    const payload = data.slice(parsed.headerLength);
-
-    // پاسخ اولیه استاندارد VLESS (نسخه 0 + 0 بایت addons)
-    webSocket.send(new Uint8Array([0, 0]));
-
-    // باز کردن پل با سوکت خروجی
-    const tcpSocket = await (async () => {
-      // برای جلوگیری از دو بار accept کردن، مستقیم از منطق پل استفاده می‌کنیم
-      return { outboundHost, port: parsed.port, payload };
-    })();
-
-    // اتصال مستقیم و ارسال payload اولیه
-    const { connect } = await import("cloudflare:sockets");
-    const socket = connect({ hostname: tcpSocket.outboundHost, port: tcpSocket.port });
-    const writer = socket.writable.getWriter();
-    if (tcpSocket.payload.byteLength > 0) {
-      await writer.write(tcpSocket.payload);
-    }
-
-    webSocket.addEventListener("message", async (msgEvent) => {
-      if (msgEvent.data instanceof ArrayBuffer) {
-        try {
-          await writer.write(new Uint8Array(msgEvent.data));
-        } catch {}
+      if (initialized && writer) {
+        await writer.write(data);
+        return;
       }
-    });
 
-    (async () => {
-      try {
-        const reader = socket.readable.getReader();
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value && value.byteLength > 0) {
-            webSocket.send(value);
+      const parsed = parseVlessHeader(data, config.uuid);
+      if (!parsed) {
+        webSocket.close(1008, "Invalid VLESS header");
+        return;
+      }
+
+      initialized = true;
+      const outboundHost = resolveOutboundHost(url, config.proxyIp, parsed.hostname);
+      const payload = data.slice(parsed.headerLength);
+
+      webSocket.send(new Uint8Array([0, 0]));
+
+      const socket = connect({ hostname: outboundHost, port: parsed.port });
+      writer = socket.writable.getWriter();
+
+      if (payload.byteLength > 0) {
+        await writer.write(payload);
+      }
+
+      (async () => {
+        try {
+          const reader = socket.readable.getReader();
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              webSocket.send(value);
+            }
           }
-        }
+        } catch {}
+      })();
+    } catch {
+      try {
+        webSocket.close(1011, "VLESS stream error");
       } catch {}
-    })();
+    }
   });
 
-  // یک Response با status 101 برای ارتقای WebSocket برمی‌گردانیم
   return new Response(null, {
     status: 101,
     webSocket,
